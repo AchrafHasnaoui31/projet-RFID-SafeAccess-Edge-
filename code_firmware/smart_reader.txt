@@ -1,0 +1,313 @@
+// SafeAccess Edge - lecteur RFID de porte
+//change vers .js
+
+var ZONE = "__ZONE__";
+var ALLOWED = __ALLOWED__;
+
+var DB_ID   = [1001,     2001,      2002,      3001];
+var DB_NAME = ["Achraf", "Sara",    "Yassine", "Visiteur"];
+var DB_ROLE = ["ADMIN",  "EMPLOYE", "EMPLOYE", "VISITEUR"];
+var BL_ID     = [2099];
+var BL_REASON = ["Badge vole"];
+
+var DOOR_SLOT = 0;
+var LCD_SLOT = 1;
+var OPEN_TIME = 6;
+var MAX_FAIL = 3;
+var LOCKOUT_TIME = 30;
+var MSG_TIME = 5;
+
+var X_READ_DISTANCE = 50;
+var Y_READ_DISTANCE = 50;
+
+var ST_VALID = 0, ST_INVALID = 1, ST_WAITING = 2;
+var MODE_NORMAL = 0, MODE_EVAC = 1, MODE_LOCKDOWN = 2;
+
+var cardID = 0;
+var lastCardID = 0;
+var goneCount = 0;
+var status = ST_WAITING;
+var occupancy = 0;
+var alarm = 0;
+var mode = MODE_NORMAL;
+
+var insideIdx = [];
+var failCount = 0;
+var lockoutTimer = 0;
+var openTimer = 0;
+var msgTimer = 0;
+var doorCmd = "0,1";
+var lcdText = "";
+
+function toInt(v) {
+	var n = parseInt(String(v), 10);
+	return isNaN(n) ? 0 : n;
+}
+function indexOfId(list, id) {
+	var n = toInt(id);
+	for (var i = 0; i < list.length; i++) {
+		if (list[i] == n) return i;
+	}
+	return -1;
+}
+function allowedRole(role) {
+	for (var i = 0; i < ALLOWED.length; i++) if (ALLOWED[i] == role) return true;
+	return false;
+}
+function isInside(u) { return indexOfId(insideIdx, u) >= 0; }
+function removeInside(u) {
+	var out = [];
+	for (var i = 0; i < insideIdx.length; i++) if (insideIdx[i] != u) out.push(insideIdx[i]);
+	insideIdx = out;
+}
+function hostInside() {
+	for (var i = 0; i < insideIdx.length; i++) {
+		if (DB_ROLE[insideIdx[i]] != "VISITEUR") return true;
+	}
+	return false;
+}
+
+function setup() {
+	IoEClient.setup({
+		type: "RFID Reader",
+		states: [
+			{ name: "Card ID", type: "number", unit: "", controllable: false },
+			{ name: "Status", type: "options",
+			  options: { "0": "Valid", "1": "Invalid", "2": "Waiting" }, controllable: true },
+			{ name: "Occupancy", type: "number", unit: "pers.", controllable: false },
+			{ name: "Alarm", type: "bool", controllable: true },
+			{ name: "Mode", type: "options",
+			  options: { "0": "Normal", "1": "Evacuation", "2": "Lockdown" }, controllable: true }
+		]
+	});
+	IoEClient.onInputReceive = function (input) {
+		processRemote(input);
+	};
+	lockDoor();
+	showIdle();
+	report();
+	log("Demarrage du lecteur, zone " + ZONE);
+}
+
+function loop() {
+	try {
+		readCard();
+		tick();
+	} catch (e) {
+		lcdText = "ERREUR FIRMW.\n" + String(e).substring(0, 16);
+		Serial.println("Erreur: " + e);
+	}
+	customWrite(DOOR_SLOT, doorCmd);
+	customWrite(LCD_SLOT, lcdText);
+	delay(1000);
+}
+
+function readCard() {
+	var devices = devicesAt(getCenterX(), getCenterY(), X_READ_DISTANCE, Y_READ_DISTANCE);
+	var found = 0;
+	for (var i = 0; i < devices.length; ++i) {
+		if (devices[i] == getName()) continue;
+		var id = toInt(getDeviceProperty(devices[i], "CardID"));
+		if (id > 0) { found = id; break; }
+	}
+	if (found === 0) {
+		cardID = 0;
+		if (++goneCount >= 3) lastCardID = 0;
+		if (status !== ST_WAITING && openTimer === 0) setStatus(ST_WAITING);
+		return;
+	}
+	cardID = found;
+	goneCount = 0;
+	if (cardID !== lastCardID) {
+		lastCardID = cardID;
+		handleBadge(cardID);
+	}
+}
+
+function handleBadge(id) {
+	var u = indexOfId(DB_ID, id);
+	var b = indexOfId(BL_ID, id);
+
+	if (b >= 0) {
+		log("ALERTE badge " + id + " en liste noire (" + BL_REASON[b] + ")");
+		raiseAlarm();
+		deny("CARTE BLOQUEE", "SECU ALERTEE");
+		return;
+	}
+
+	if (mode === MODE_EVAC) {
+		if (u >= 0 && isInside(u)) {
+			removeInside(u);
+			occupancy = insideIdx.length;
+			log("EVACUATION " + DB_NAME[u] + " sorti, restants=" + occupancy);
+		}
+		setStatus(u >= 0 ? ST_VALID : ST_INVALID);
+		showEvac();
+		return;
+	}
+
+	var isAdmin = (u >= 0 && DB_ROLE[u] == "ADMIN");
+	if (lockoutTimer > 0 && !isAdmin) {
+		deny("LECTEUR BLOQUE", "Attendre " + lockoutTimer + "s");
+		return;
+	}
+	if (u < 0) { fail(id, "BADGE INCONNU"); return; }
+	if (mode === MODE_LOCKDOWN && !isAdmin) { fail(id, "CONFINEMENT"); return; }
+	if (!allowedRole(DB_ROLE[u])) { fail(id, "NON AUTORISE"); return; }
+	if (DB_ROLE[u] == "VISITEUR" && !isInside(u) && !hostInside()) { fail(id, "HOTE ABSENT"); return; }
+
+	failCount = 0;
+	if (isAdmin && (alarm === 1 || lockoutTimer > 0)) {
+		lockoutTimer = 0;
+		setAlarm(0);
+		log("Alarme acquittee par " + DB_NAME[u]);
+	}
+	var line1;
+	if (isInside(u)) {
+		removeInside(u);
+		line1 = "AU REVOIR";
+		log("SORTIE " + id + " " + DB_NAME[u] + " (" + DB_ROLE[u] + ")");
+	} else {
+		insideIdx.push(u);
+		line1 = "BIENVENUE";
+		log("ENTREE " + id + " " + DB_NAME[u] + " (" + DB_ROLE[u] + ")");
+	}
+	occupancy = insideIdx.length;
+	setStatus(ST_VALID);
+	openDoor();
+	show(line1 + "\n" + DB_NAME[u], MSG_TIME);
+	report();
+}
+
+function fail(id, reason) {
+	failCount++;
+	log("REFUS badge " + id + " : " + reason + " (" + failCount + "/" + MAX_FAIL + ")");
+	if (failCount >= MAX_FAIL) {
+		lockoutTimer = LOCKOUT_TIME;
+		failCount = 0;
+		raiseAlarm();
+		deny("TROP D'ESSAIS", "BLOQUE " + LOCKOUT_TIME + "s");
+		return;
+	}
+	deny("ACCES REFUSE", reason);
+}
+
+function deny(l1, l2) {
+	setStatus(ST_INVALID);
+	if (mode !== MODE_EVAC) lockDoor();
+	show(l1 + "\n" + l2, MSG_TIME);
+	report();
+}
+
+function tick() {
+	if (openTimer > 0) {
+		openTimer--;
+		if (openTimer === 0 && mode !== MODE_EVAC) lockDoor();
+	}
+	if (lockoutTimer > 0) {
+		lockoutTimer--;
+		if (lockoutTimer === 0) log("Fin du blocage du lecteur");
+	}
+	if (msgTimer > 0) {
+		msgTimer--;
+		if (msgTimer === 0) {
+			if (mode === MODE_EVAC) showEvac(); else showIdle();
+		}
+	}
+}
+
+function openDoor() {
+	doorCmd = "1,0";
+	customWrite(DOOR_SLOT, doorCmd);
+	openTimer = OPEN_TIME;
+}
+
+function lockDoor() {
+	doorCmd = "0,1";
+	customWrite(DOOR_SLOT, doorCmd);
+	openTimer = 0;
+}
+
+function show(text, seconds) {
+	lcdText = text;
+	customWrite(LCD_SLOT, lcdText);
+	msgTimer = seconds;
+}
+
+function showIdle() {
+	if (mode === MODE_LOCKDOWN) show("CONFINEMENT\nADMIN SEUL", 0);
+	else show(ZONE + "\nPresents: " + occupancy, 0);
+}
+
+function showEvac() {
+	show("EVACUATION\nRestants: " + occupancy, 0);
+}
+
+function setStatus(s) {
+	status = s;
+	analogWrite(A1, s);
+	report();
+}
+
+function raiseAlarm() { setAlarm(1); }
+
+function setAlarm(a) {
+	alarm = a;
+	report();
+}
+
+function setMode(m) {
+	if (m === mode) return;
+	mode = m;
+	log("Mode -> " + ["Normal", "Evacuation", "Confinement"][m]);
+	if (mode === MODE_EVAC) {
+		doorCmd = "1,0";
+		customWrite(DOOR_SLOT, doorCmd);
+		openTimer = 0;
+		showEvac();
+	} else {
+		lockDoor();
+		showIdle();
+	}
+	report();
+}
+
+function report() {
+	IoEClient.reportStates(cardID + "," + status + "," + occupancy + "," + alarm + "," + mode);
+}
+
+function toBool(v) {
+	return v == "1" || v == "true" || v === 1 || v === true;
+}
+
+function processRemote(data) {
+	if (!data || data.length <= 0) return;
+	var f = String(data).split(",");
+	if (f.length > 1 && f[1] !== "") {
+		if (f[1] == "0" && status !== ST_VALID) {
+			log("Ouverture a distance (tableau de bord)");
+			setStatus(ST_VALID);
+			openDoor();
+			show("OUVERTURE\nA DISTANCE", MSG_TIME);
+		}
+	}
+	if (f.length > 3 && f[3] !== "") {
+		var a = toBool(f[3]) ? 1 : 0;
+		if (a === 0 && alarm === 1) {
+			lockoutTimer = 0;
+			failCount = 0;
+			log("Alarme acquittee a distance");
+			setAlarm(0);
+		} else if (a === 1 && alarm === 0) {
+			setAlarm(1);
+		}
+	}
+	if (f.length > 4 && f[4] !== "") {
+		var m = toInt(f[4]);
+		if (m >= 0 && m <= 2) setMode(m);
+	}
+}
+
+function log(msg) {
+	Serial.println("[" + ZONE + "] " + msg);
+}

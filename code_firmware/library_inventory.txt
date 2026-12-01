@@ -1,0 +1,117 @@
+// SafeAccess Edge - lecteur d'inventaire (Wi-Fi)
+//change vers .js
+var BOOK_ID    = [9001, 9002, 9003, 9004];
+var BOOK_TITLE = ["Reseaux Cisco", "IoT Capteurs", "Python IoT", "Securite RFID"];
+var X_READ_DISTANCE = 180;
+var Y_READ_DISTANCE = 180;
+var LCD_SLOT = 0;
+
+var onShelf = [0, 0, 0, 0];
+var loaned  = [0, 0, 0, 0];
+var shelfCount = 0, missing = 0;
+var lastReport = "";
+var lcdText = "";
+var page = 0;
+var beat = 0;
+var DEBUG = __DEBUG__;
+var rxCount = 0, rxLast = "";
+
+function toInt(v) {
+	var n = parseInt(String(v), 10);
+	return isNaN(n) ? 0 : n;
+}
+function toBit(v) { return (v == "1" || v == "true") ? 1 : 0; }
+
+var CODE_OPTIONS = {};
+for (var c = 0; c < 16; c++) CODE_OPTIONS[String(c)] = String(c);
+var loansCode = 0;
+
+function setup() {
+	IoEClient.setup({
+		type: "RFID Inventory Reader",
+		states: [
+			{ name: "On Shelf", type: "number", unit: "livres", controllable: false },
+			{ name: "Missing", type: "number", unit: "livres", controllable: false },
+			{ name: "Loans Code", type: "options", options: CODE_OPTIONS, controllable: true },
+			{ name: "Rayon Reseaux", type: "bool", controllable: false },
+			{ name: "Rayon IoT", type: "bool", controllable: false },
+			{ name: "Rayon Python", type: "bool", controllable: false },
+			{ name: "Rayon Securite", type: "bool", controllable: false }
+		]
+	});
+	IoEClient.onInputReceive = function (input) { processRemote(input); };
+	Serial.println("[INVENTAIRE] pret, zone " + X_READ_DISTANCE + "x" + Y_READ_DISTANCE);
+}
+
+function loop() {
+	try {
+		scan();
+		compute();
+		report();
+		display();
+		if (DEBUG) lcdText = "RX" + rxCount + " B" + beat + "\n" + rxLast;
+	} catch (e) {
+		lcdText = "ERREUR FIRMW.\n" + String(e).substring(0, 16);
+		Serial.println("Erreur: " + e);
+	}
+	customWrite(LCD_SLOT, lcdText);
+	delay(1000);
+}
+
+function scan() {
+	var seen = [0, 0, 0, 0];
+	var devices = devicesAt(getCenterX(), getCenterY(), X_READ_DISTANCE, Y_READ_DISTANCE);
+	for (var i = 0; i < devices.length; ++i) {
+		if (devices[i] == getName()) continue;
+		var id = toInt(getDeviceProperty(devices[i], "CardID"));
+		for (var b = 0; b < BOOK_ID.length; b++) if (BOOK_ID[b] == id) seen[b] = 1;
+	}
+	onShelf = seen;
+}
+
+function compute() {
+	shelfCount = 0; missing = 0;
+	for (var b = 0; b < BOOK_ID.length; b++) {
+		if (onShelf[b] === 1) shelfCount++;
+		else if (loaned[b] !== 1) missing++;
+	}
+}
+
+function report() {
+	var r = shelfCount + "," + missing;
+	r += "," + loansCode;
+	for (var c = 0; c < BOOK_ID.length; c++) r += "," + onShelf[c];
+	beat++;
+	if (r !== lastReport || beat % 5 === 0) {
+		lastReport = r;
+		IoEClient.reportStates(r);
+		Serial.println("[INVENTAIRE] en rayon=" + shelfCount + " manquants=" + missing);
+	}
+}
+
+function display() {
+	var line1 = "RAYON " + shelfCount + "/" + BOOK_ID.length + " PRET " + countLoaned();
+	if (rxCount === 0) { lcdText = line1 + "\nSync serveur..."; return; }
+	if (missing === 0) { lcdText = line1 + "\nInventaire OK"; return; }
+	var list = [];
+	for (var b = 0; b < BOOK_ID.length; b++) if (onShelf[b] !== 1 && loaned[b] !== 1) list.push(b);
+	page = (page + 1) % (list.length * 2);
+	lcdText = line1 + "\nMANQUE:" + BOOK_TITLE[list[(page - page % 2) / 2]];
+}
+
+function countLoaned() {
+	var n = 0;
+	for (var b = 0; b < loaned.length; b++) if (loaned[b] === 1) n++;
+	return n;
+}
+
+function processRemote(data) {
+	rxCount++; rxLast = String(data);
+	if (!data || data.length <= 0) return;
+	var f = String(data).split(",");
+	if (f.length > 2 && f[2] !== "") {
+		loansCode = toInt(f[2]);
+		var code = loansCode;
+		for (var b = 0; b < BOOK_ID.length; b++) { loaned[b] = code % 2; code = (code - code % 2) / 2; }
+	}
+}

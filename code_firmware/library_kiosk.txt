@@ -1,0 +1,197 @@
+// SafeAccess Edge - borne de pret de la bibliotheque
+//change vers .js
+var BOOK_ID    = [9001, 9002, 9003, 9004];
+var BOOK_TITLE = ["Reseaux Cisco", "IoT Capteurs", "Python IoT", "Securite RFID"];
+var STUDENT_ID   = [5001, 5002];
+var STUDENT_NAME = ["Achraf", "Sara"];
+
+var MAX_LOANS = 3;
+var SESSION_TIME = 60;
+var MSG_TIME = 5;
+var BOOT_TIME = 40;
+var LCD_SLOT = 1;
+var X_READ_DISTANCE = 50;
+var Y_READ_DISTANCE = 50;
+var ST_VALID = 0, ST_INVALID = 1, ST_WAITING = 2;
+
+var loanOf = [-1, -1, -1, -1];
+var cardID = 0, status = ST_WAITING;
+var lastStudent = 0, lastBook = 0, lastOther = 0;
+var goneStudent = 0, goneBook = 0, goneOther = 0;
+var GONE_LIMIT = 3;
+var session = -1;
+var sessionTimer = 0, msgTimer = 0;
+var lcdText = "";
+var beat = 0;
+
+function toInt(v) {
+	var n = parseInt(String(v), 10);
+	return isNaN(n) ? 0 : n;
+}
+function indexOfId(list, id) {
+	for (var i = 0; i < list.length; i++) if (list[i] == id) return i;
+	return -1;
+}
+function countLoans(st) {
+	var n = 0;
+	for (var i = 0; i < loanOf.length; i++) if (loanOf[i] == st) n++;
+	return n;
+}
+function totalLoans() {
+	var n = 0;
+	for (var i = 0; i < loanOf.length; i++) if (loanOf[i] >= 0) n++;
+	return n;
+}
+
+var CODE_OPTIONS = {};
+for (var c = 0; c < 16; c++) CODE_OPTIONS[String(c)] = String(c);
+function loansCode() {
+	var code = 0, bit = 1;
+	for (var i = 0; i < loanOf.length; i++) { if (loanOf[i] >= 0) code += bit; bit = bit * 2; }
+	return code;
+}
+
+function setup() {
+	IoEClient.setup({
+		type: "RFID Library Kiosk",
+		states: [
+			{ name: "Card ID", type: "number", unit: "", controllable: false },
+			{ name: "Status", type: "options",
+			  options: { "0": "Valid", "1": "Invalid", "2": "Waiting" }, controllable: false },
+			{ name: "Loans", type: "number", unit: "livres", controllable: false },
+			{ name: "Pret Reseaux", type: "bool", controllable: false },
+			{ name: "Pret IoT", type: "bool", controllable: false },
+			{ name: "Pret Python", type: "bool", controllable: false },
+			{ name: "Pret Securite", type: "bool", controllable: false },
+			{ name: "Loans Code", type: "options", options: CODE_OPTIONS, controllable: false },
+			{ name: "Uptime", type: "number", unit: "s", controllable: false }
+		]
+	});
+	showIdle();
+	report();
+	log("Borne libre-service prete");
+}
+
+function loop() {
+	try {
+		beat++;
+		if (beat <= BOOT_TIME) {
+			lcdText = "DEMARRAGE " + (BOOT_TIME - beat) + "s\nConnexion reseau";
+			if (beat === BOOT_TIME) showIdle();
+			customWrite(LCD_SLOT, lcdText);
+			if (beat % 5 === 0) report();
+			delay(1000);
+			return;
+		}
+		readCards();
+		tick();
+		if (beat % 5 === 0) report();
+	} catch (e) {
+		lcdText = "ERREUR FIRMW.\n" + String(e).substring(0, 16);
+		Serial.println("Erreur: " + e);
+	}
+	customWrite(LCD_SLOT, lcdText);
+	delay(1000);
+}
+
+function readCards() {
+	var devices = devicesAt(getCenterX(), getCenterY(), X_READ_DISTANCE, Y_READ_DISTANCE);
+	var student = 0, book = 0, other = 0;
+	for (var i = 0; i < devices.length; ++i) {
+		if (devices[i] == getName()) continue;
+		var id = toInt(getDeviceProperty(devices[i], "CardID"));
+		if (id <= 0) continue;
+		if (indexOfId(STUDENT_ID, id) >= 0) { if (student === 0) student = id; }
+		else if (indexOfId(BOOK_ID, id) >= 0) { if (book === 0) book = id; }
+		else if (other === 0) other = id;
+	}
+	cardID = book || student || other;
+
+	if (student !== 0) { goneStudent = 0; if (student !== lastStudent) { lastStudent = student; openSession(student); } }
+	else if (++goneStudent >= GONE_LIMIT) lastStudent = 0;
+	if (student !== 0 && session >= 0) sessionTimer = SESSION_TIME;
+
+	if (book !== 0) { goneBook = 0; if (book !== lastBook) { lastBook = book; handleBook(book); } }
+	else if (++goneBook >= GONE_LIMIT) lastBook = 0;
+
+	if (other !== 0) {
+		goneOther = 0;
+		if (other !== lastOther) {
+			lastOther = other;
+			setStatus(ST_INVALID);
+			show("CARTE INCONNUE\n" + other, MSG_TIME);
+			log("Carte inconnue " + other);
+		}
+	} else if (++goneOther >= GONE_LIMIT) lastOther = 0;
+
+	if (cardID === 0 && status !== ST_WAITING) setStatus(ST_WAITING);
+}
+
+function openSession(id) {
+	session = indexOfId(STUDENT_ID, id);
+	sessionTimer = SESSION_TIME;
+	setStatus(ST_VALID);
+	show("BONJOUR " + STUDENT_NAME[session] + "\nPosez un livre", MSG_TIME);
+	log("Session ouverte : " + STUDENT_NAME[session]);
+}
+
+function handleBook(id) {
+	var b = indexOfId(BOOK_ID, id);
+	if (session < 0) {
+		setStatus(ST_INVALID);
+		show("CARTE ETUDIANT\nD'ABORD SVP", MSG_TIME);
+		return;
+	}
+	var who = STUDENT_NAME[session];
+	if (loanOf[b] == session) {
+		loanOf[b] = -1;
+		setStatus(ST_VALID);
+		show("RETOUR OK\n" + BOOK_TITLE[b], MSG_TIME);
+		log("RETOUR " + id + " " + BOOK_TITLE[b] + " par " + who);
+	} else if (loanOf[b] >= 0) {
+		setStatus(ST_INVALID);
+		show("DEJA EMPRUNTE\n" + BOOK_TITLE[b], MSG_TIME);
+	} else if (countLoans(session) >= MAX_LOANS) {
+		setStatus(ST_INVALID);
+		show("QUOTA ATTEINT\nMax " + MAX_LOANS + " livres", MSG_TIME);
+	} else {
+		loanOf[b] = session;
+		setStatus(ST_VALID);
+		show("EMPRUNT OK\n" + BOOK_TITLE[b], MSG_TIME);
+		log("EMPRUNT " + id + " " + BOOK_TITLE[b] + " par " + who);
+	}
+	sessionTimer = SESSION_TIME;
+	report();
+}
+
+function tick() {
+	if (sessionTimer > 0) {
+		sessionTimer--;
+		if (sessionTimer === 0) {
+			log("Session fermee : " + STUDENT_NAME[session]);
+			session = -1;
+			if (msgTimer === 0) showIdle();
+		}
+	}
+	if (msgTimer > 0) {
+		msgTimer--;
+		if (msgTimer === 0) {
+			if (session >= 0) show(STUDENT_NAME[session] + " (" + countLoans(session) + "/" + MAX_LOANS + ")\nPosez un livre", 0);
+			else showIdle();
+		}
+	}
+}
+
+function show(text, seconds) { lcdText = text; customWrite(LCD_SLOT, lcdText); msgTimer = seconds; }
+function showIdle() { show("LIBRE-SERVICE\nPrets: " + totalLoans() + "/" + BOOK_ID.length, 0); }
+
+function setStatus(s) { status = s; analogWrite(A1, s); report(); }
+
+function report() {
+	var r = cardID + "," + status + "," + totalLoans();
+	for (var i = 0; i < loanOf.length; i++) r += "," + (loanOf[i] >= 0 ? 1 : 0);
+	r += "," + loansCode() + "," + beat;
+	IoEClient.reportStates(r);
+}
+
+function log(msg) { Serial.println("[BORNE] " + msg); }
