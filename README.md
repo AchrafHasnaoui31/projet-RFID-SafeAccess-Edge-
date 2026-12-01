@@ -203,4 +203,4 @@ The accompanying [project report (PDF)](Compte_rendu_SafeAccess_Edge_RFID_Achraf
 
 ## License
 
-No license is currently specified in this repository. Unless the repository owner adds one, all rights remain with the respective copyright holder; do not assume the source or project assets are licensed for reuse.
+No license is currently specified in this repository
